@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""JPE-2.3 16-bit Deterministic Protocol Processor Assembler & Firmware Library.
+
+Contract enforcement (closes F3, F5, F7, F8):
+  - IN / OUT are strictly 1-bit shift operations per instruction (cnt must be 1).
+  - PEE0 exposes 3 side-set pins (uo_out[2,3,7]); PEE1 exposes 2 side-set pins (uo_out[5,6]).
+  - SET BIDIR (dst=5) sets pins_out[5:4] independently in non-differential mode.
+  - OUT PINDIRS (dst=1) drives open-drain SDA OE (~raw_out_bit: 0 -> drive low, 1 -> release).
+  - Hardware auto-repeat bit-stuffing holds PC & OSR during stuffed 0 slots on OUT (cod=1, stuff_en=1).
+"""
+
+from __future__ import annotations
+import argparse
+import sys
+import zlib
+
+COND_MAP = {"ALWAYS": 0, "!X": 1, "X--": 2, "!Y": 3, "Y--": 4, "PIN": 5, "SE0": 6, "COLL": 7}
+WAIT_SRC = {"PIN": 0, "EDGE": 1, "DPLL": 2, "SE0": 3}
+IN_SRC   = {"PINS": 0, "X": 1, "Y": 2, "CRC": 3, "RX_HIST": 4, "SDA": 5}
+OUT_DST  = {"PINS": 0, "PINDIRS": 1, "X": 2, "Y": 3, "PC": 4}
+ALU_DST  = {"X": 0, "Y": 1, "ISR": 2, "OSR": 3, "RET": 4}
+ALU_OP   = {"MOV": 0, "INV": 1, "XOR": 2, "AND": 3, "INC": 4, "DEC": 5, "BITREV": 6}
+ALU_SRC  = {"X": 0, "Y": 1, "ISR": 2, "OSR": 3, "PINS": 4, "CRC": 5, "MBOX": 6}
+SET_DST  = {"PINS": 0, "PINDIRS": 1, "X": 2, "Y": 3, "IRQ": 4, "BIDIR": 5}
+CFG_SUB  = {"CRC_INIT": 0, "DPLL_SNAP": 1, "STUFF_CLR": 2, "NRZI_CLR": 3, "MANCH_SET": 4}
+
+
+def enc_jmp(addr: int, cond: str = "ALWAYS", call: bool = False) -> int:
+    return (0b000 << 13) | ((1 if call else 0) << 12) | (COND_MAP[cond] << 9) | (addr & 0x1FF)
+
+
+def enc_wait(src: str, pol: int = 1, idx: int = 0, dly: int = 0) -> int:
+    return (0b001 << 13) | ((dly & 7) << 10) | ((pol & 1) << 9) | (WAIT_SRC[src] << 7) | ((idx & 7) << 4)
+
+
+def enc_in(src: str = "PINS", cnt: int = 1, crc: int = 0, cod: int = 0, side_dly: int = 0) -> int:
+    if cnt != 1:
+        raise ValueError(f"JPE-2.3 IN shifts strictly 1 bit per instruction (got cnt={cnt})")
+    return (0b010 << 13) | ((side_dly & 7) << 10) | (IN_SRC[src] << 7) | ((cnt & 0x1F) << 2) | ((crc & 1) << 1) | (cod & 1)
+
+
+def enc_out(dst: str = "PINS", cnt: int = 1, crc: int = 0, cod: int = 0, side_dly: int = 0) -> int:
+    if cnt != 1:
+        raise ValueError(f"JPE-2.3 OUT shifts strictly 1 bit per instruction (got cnt={cnt})")
+    return (0b011 << 13) | ((side_dly & 7) << 10) | (OUT_DST[dst] << 7) | ((cnt & 0x1F) << 2) | ((crc & 1) << 1) | (cod & 1)
+
+
+def enc_fifo(direction: str, block: int = 1, sel: int = 0, side_dly: int = 0) -> int:
+    d = 1 if direction == "PULL" else 0
+    return (0b100 << 13) | ((side_dly & 7) << 10) | (d << 9) | ((block & 1) << 8) | ((sel & 7) << 4)
+
+
+def enc_alu(dst: str, op: str = "MOV", src: str = "X", side_dly: int = 0) -> int:
+    return (0b101 << 13) | ((side_dly & 7) << 10) | (ALU_DST[dst] << 7) | (ALU_OP[op] << 4) | (ALU_SRC[src] << 1)
+
+
+def enc_set(dst: str, imm5: int, side_dly: int = 0) -> int:
+    return (0b110 << 13) | ((side_dly & 7) << 10) | (SET_DST[dst] << 7) | ((imm5 & 0x1F) << 2)
+
+
+def enc_cfg(subop: str, param: int = 0, side_dly: int = 0) -> int:
+    return (0b111 << 13) | ((side_dly & 7) << 10) | (CFG_SUB[subop] << 7) | (param & 0x7F)
+
+
+def build_uart_tx_fw(bit_dly: int = 5) -> list[int]:
+    """
+    Cycle-exact 8N1 UART TX firmware (0.00% baud timing error across Start, D0..D7, Stop).
+    Bit period = bit_dly + 3 cycles (or ticks when cfg_reg[13] NCO execution pacing is enabled).
+      - Start bit: SET PINS 0 (dly=bit_dly+1) + SET X 7 (1 cyc) = bit_dly + 3 cycles
+      - Bits 0..6: OUT PINS (dly=bit_dly -> bit_dly+1 cyc) + taken JMP (2 cyc) = bit_dly + 3 cycles
+      - Bit 7    : OUT PINS (dly=bit_dly -> bit_dly+1 cyc) + not-taken JMP (1 cyc) + NOP (1 cyc) = bit_dly + 3 cycles
+      - Stop bit : SET PINS 1 (dly=bit_dly+2 -> bit_dly+3 cyc)
+    """
+    assert 0 <= bit_dly <= 5
+    return [
+        enc_set("PINS", 1),                          # 0: Idle HIGH
+        enc_fifo("PULL", block=1),                   # 1: Wait & pull byte into OSR
+        enc_set("PINS", 0, side_dly=bit_dly + 1),    # 2: Start bit LOW (bit_dly+2 cyc)
+        enc_set("X", 7),                             # 3: 8 data bits (+1 cyc -> total bit_dly+3)
+        enc_out("PINS", 1, side_dly=bit_dly),        # 4: Shift 1 bit LSB-first (bit_dly+1 cyc)
+        enc_jmp(4, cond="X--"),                      # 5: Taken=2 cyc (total bit_dly+3); not-taken=1 cyc
+        enc_alu("Y", "MOV", "Y"),                    # 6: 1-cycle pad so bit 7 == bit_dly+3 cyc
+        enc_set("PINS", 1, side_dly=bit_dly + 2),    # 7: Stop bit HIGH (bit_dly+3 cyc)
+        enc_set("IRQ", 1),                           # 8: Signal byte done
+        enc_jmp(1, cond="ALWAYS"),                   # 9: Next byte
+    ]
+
+
+def build_nco_edge_wait_fw() -> list[int]:
+    """F5 Test: Under NCO pacing (cfg_reg[13]=1), WAIT EDGE catches a 1-cycle rising pulse between ticks."""
+    return [
+        enc_wait("EDGE", pol=1, idx=0),              # 0: Wait for rising edge on pins_in[0] (latched across pace_stall!)
+        enc_set("X", 0x15),                          # 1: Marker 0x15
+        enc_alu("ISR", "MOV", "X"),                  # 2: ISR = 0x15
+        enc_fifo("PUSH", block=0),                   # 3: Push to RX FIFO
+        enc_set("IRQ", 1),                           # 4: Signal edge captured
+        enc_jmp(5, cond="ALWAYS"),                   # 5: Halt
+    ]
+
+
+def build_spi_mode0_fw() -> list[int]:
+    """SPI Mode 0 (CPOL=0, CPHA=0) Full-Duplex Controller with 1-bit Side-Set SCK (uo_out[2])."""
+    return [
+        enc_fifo("PULL", block=1, side_dly=0),       # 0: Pull TX byte (SCK=0)
+        enc_set("X", 7, side_dly=0),                 # 1: 8-bit loop (SCK=0)
+        enc_out("PINS", 1, side_dly=3),              # 2: Drive MOSI with SCK=0 (+3 dly > 2-FF sync)
+        enc_in("PINS", 1, side_dly=6),               # 3: SCK=1 (bit2=1) + sample MISO (+2 dly)
+        enc_jmp(2, cond="X--"),                      # 4: Loop 8 bits (SCK returns 0 on next OUT)
+        enc_fifo("PUSH", block=0, side_dly=0),       # 5: Push captured MISO byte (SCK=0)
+        enc_set("IRQ", 1, side_dly=0),               # 6: Done
+        enc_jmp(7, cond="ALWAYS"),                   # 7: Halt
+    ]
+
+
+def build_spi_mode3_fw() -> list[int]:
+    """SPI Mode 3 (CPOL=1, CPHA=1) Full-Duplex Controller with 1-bit Side-Set SCK (uo_out[2])."""
+    return [
+        enc_set("PINS", 2, side_dly=4),              # 0: Idle SCK=1 (bit2=1)
+        enc_fifo("PULL", block=1, side_dly=4),       # 1: Pull TX byte (SCK=1)
+        enc_set("X", 7, side_dly=4),                 # 2: 8-bit loop (SCK=1)
+        enc_out("PINS", 1, side_dly=3),              # 3: Falling edge SCK=0, drive MOSI (+3 dly > 2-FF sync)
+        enc_in("PINS", 1, side_dly=6),               # 4: Rising edge SCK=1, sample MISO (+2 dly)
+        enc_jmp(3, cond="X--"),                      # 5: Loop 8 bits
+        enc_fifo("PUSH", block=0, side_dly=4),       # 6: Push captured MISO byte (SCK=1 idle)
+        enc_set("IRQ", 1, side_dly=4),               # 7: Done
+        enc_jmp(8, cond="ALWAYS"),                   # 8: Halt
+    ]
+
+
+def build_i2c_master_tx_clean_fw() -> list[int]:
+    """
+    Open-Drain I2C Master Byte TX with Clock Stretching & ACK Capture (closes F5/F7).
+    Bidir pins: bidir[0]=SDA (pins_oe[0], pins_in[6]), bidir[1]=SCL (pins_oe[1], pins_in[7]).
+    pins_out[5:4]=2'b00 (open-drain): OE=01 -> SDA=0,SCL=1; OE=11 -> SDA=0,SCL=0;
+    OE=10 -> SDA=1,SCL=0; OE=00 -> SDA=1,SCL=1.
+    Requires cfg_reg: shift_r=0 (MSB-first), ss_bits=0.
+    """
+    return [
+        enc_set("BIDIR", 0),                         # 0: Open-drain latches = 0
+        enc_set("PINDIRS", 0, side_dly=3),           # 1: Idle: SDA=H, SCL=H (oe=00)
+        enc_fifo("PULL", block=1),                   # 2: Pull I2C byte
+        enc_set("PINDIRS", 1, side_dly=3),           # 3: START: SDA=L, SCL=H (oe=01)
+        enc_set("PINDIRS", 3, side_dly=3),           # 4: SDA=L, SCL=L (oe=11)
+        enc_set("X", 7),                             # 5: 8 bits
+        # bit_loop (addr 6):
+        enc_out("PINDIRS", 1, side_dly=2),           # 6: Set SDA = bit (oe[0]=~bit), SCL stays L
+        enc_set("PINDIRS", 4, side_dly=1),           # 7: Release SCL=H ONLY (mask bit2=1, scl_oe=0)
+        enc_wait("PIN", pol=1, idx=7, dly=2),        # 8: I2C CLOCK STRETCHING: wait until SCL (pins_in[7]) == 1
+        enc_set("PINDIRS", 6, side_dly=2),           # 9: Pull SCL=L ONLY (mask bit2=1, scl_oe=1)
+        enc_jmp(6, cond="X--"),                      # 10: Loop 8 bits
+        # ACK phase (9th clock): release SDA, release SCL, wait clock stretch, sample SDA ACK
+        enc_set("PINDIRS", 2, side_dly=2),           # 11: Release SDA=H, hold SCL=L (oe=10)
+        enc_set("PINDIRS", 0, side_dly=1),           # 12: Release SCL=H (oe=00)
+        enc_wait("PIN", pol=1, idx=7, dly=2),        # 13: Wait SCL=H (supports slave clock stretching on ACK)
+        enc_in("SDA", 1, side_dly=1),                # 14: Sample ACK bit from SDA (pins_in[6]) into ISR
+        enc_set("PINDIRS", 3, side_dly=3),           # 15: Pull SCL=L & SDA=L (oe=11)
+        # STOP: release SCL=H while SDA=L, wait SCL=H, then release SDA=H
+        enc_set("PINDIRS", 1, side_dly=2),           # 16: SDA=L, SCL=H (oe=01)
+        enc_wait("PIN", pol=1, idx=7, dly=1),        # 17: Wait SCL=H
+        enc_set("PINDIRS", 0, side_dly=3),           # 18: STOP: SDA=H, SCL=H (oe=00)
+        enc_fifo("PUSH", block=0),                   # 19: Push ISR (bit0 = ACK: 0=ACK, 1=NACK)
+        enc_set("IRQ", 1),                           # 20: Done
+        enc_jmp(21, cond="ALWAYS"),                  # 21: Halt
+    ]
+
+
+build_i2c_master_tx_fw = build_i2c_master_tx_clean_fw
+
+
+def build_fifo_b2b_pull_fw() -> list[int]:
+    """F1 Test: Back-to-back PULL instructions with zero stalls between them."""
+    return [
+        enc_fifo("PULL", block=1),                   # 0: Pull byte 0 -> OSR
+        enc_alu("ISR", "MOV", "OSR"),                # 1: Copy to ISR
+        enc_fifo("PUSH", block=1),                   # 2: Push byte 0 to RX FIFO
+        enc_fifo("PULL", block=1),                   # 3: Pull byte 1 -> OSR
+        enc_fifo("PULL", block=1),                   # 4: Back-to-back PULL byte 2 -> OSR (must NOT duplicate byte 1)
+        enc_alu("ISR", "MOV", "OSR"),                # 5: Copy byte 2 to ISR
+        enc_fifo("PUSH", block=1),                   # 6: Push byte 2 to RX FIFO
+        enc_fifo("PULL", block=1),                   # 7: Pull byte 3 -> OSR
+        enc_alu("ISR", "MOV", "OSR"),                # 8: Copy byte 3 to ISR
+        enc_fifo("PUSH", block=1),                   # 9: Push byte 3 to RX FIFO
+        enc_set("IRQ", 1),                           # 10: Done
+        enc_jmp(11, cond="ALWAYS"),                  # 11: Halt
+    ]
+
+
+def build_call_stack_fw(trigger_overflow: bool = False) -> list[int]:
+    """F8 Test: 2-level nested CALL/RET (+ optional 3rd nested CALL that sets stack_ovf without branching)."""
+    return [
+        enc_set("X", 1),                             # 0: X = 1
+        enc_jmp(6, cond="ALWAYS", call=True),        # 1: CALL sub1 (depth 1)
+        enc_alu("ISR", "MOV", "X"),                  # 2: ISR = X (expected 3 after sub1+sub2 unwind)
+        enc_fifo("PUSH", block=0),                   # 3: Push X to RX FIFO
+        enc_set("IRQ", 1),                           # 4: Done
+        enc_jmp(5, cond="ALWAYS"),                   # 5: Halt
+        # sub1 (addr 6):
+        enc_alu("X", "INC", "X"),                    # 6: X = 2
+        enc_jmp(9, cond="ALWAYS", call=True),        # 7: CALL sub2 (depth 2)
+        enc_alu("RET", "MOV", "X"),                  # 8: RET to addr 2
+        # sub2 (addr 9):
+        enc_alu("X", "INC", "X"),                    # 9: X = 3
+        enc_jmp(12, cond="ALWAYS", call=True) if trigger_overflow else enc_alu("RET", "MOV", "X"), # 10: depth-3 CALL (sets stack_ovf, falls through to RET!) or RET
+        enc_alu("RET", "MOV", "X"),                  # 11: RET to addr 8 (valid stack preserved!)
+        # sub3 (addr 12, unreachable on overflow):
+        enc_set("X", 0x1F),                          # 12: Poison value (must NOT execute on overflow!)
+        enc_jmp(13, cond="ALWAYS"),                  # 13: Halt
+    ]
+
+
+def build_usb_ls_tx_fw(num_payload_bytes: int = 2) -> list[int]:
+    """
+    Wire-Compliant Low-Speed USB (1.5 Mbps) DATA0 Packet TX (closes F7):
+      - True Low-Speed J-state idle: D+=0, D-=1 (SET PINS imm5=2, NRZI_CLR=0)
+      - TX FIFO input stream: [SYNC=0x80, PID=0xC3, payload_0, ..., payload_{N-1}]
+      - Hardware auto-repeat bit-stuffing across PID, payload, AND on-wire CRC-16 trailer!
+        (Every stuffed 0 automatically holds PC & OSR, eliminating any fixed-slot hack.)
+      - On-wire 16-bit inverted CRC-16 trailer followed by 2-bit SE0 EOP and 1-bit LS J idle.
+      - Combine with cfg_reg[13]=1 (NCO pacing) for exact 1.5 Mbps wire cadence at 60 MHz.
+    """
+    return [
+        enc_cfg("CRC_INIT"),                             # 0: Reset CRC-16 (0xFFFF) + ones_cnt=0
+        enc_cfg("STUFF_CLR"),                            # 1: Clear bit-stuff counter
+        enc_cfg("NRZI_CLR", 0),                          # 2: Low-Speed USB J idle state (D+=0, D-=1)
+        enc_set("PINS", 2, side_dly=3),                  # 3: Drive LS J idle (D+=0, D-=1, OE=11)
+        # Transmit SYNC (0x80) + PID (0xC3) with crc=0, cod=1 (NRZI + bit-stuffing):
+        enc_set("Y", 1),                                 # 4: 2 header bytes (SYNC, PID)
+        enc_fifo("PULL", block=1),                       # 5: Pull SYNC then PID
+        enc_set("X", 7),                                 # 6: 8 bits (hardware auto-repeats any stuffed 0!)
+        enc_out("PINS", 1, crc=0, cod=1, side_dly=0),    # 7: NRZI + bit-stuffing (crc=0)
+        enc_jmp(7, cond="X--"),                          # 8: Loop 8 data bits
+        enc_jmp(5, cond="Y--"),                          # 9: Next header byte
+        # Transmit payload bytes with crc=1, cod=1 (NRZI + bit-stuffing + live CRC-16):
+        enc_set("Y", max(0, num_payload_bytes - 1)),     # 10: Payload byte count - 1
+        enc_fifo("PULL", block=1),                       # 11: Pull next payload byte
+        enc_set("X", 7),                                 # 12: 8 bits (hardware auto-repeats any stuffed 0!)
+        enc_out("PINS", 1, crc=1, cod=1, side_dly=0),    # 13: NRZI + bit-stuffing + CRC-16
+        enc_jmp(13, cond="X--"),                         # 14: Loop 8 data bits
+        enc_jmp(11, cond="Y--"),                         # 15: Next payload byte
+        # Transmit on-wire inverted CRC-16 low byte (~CRC[7:0]):
+        enc_fifo("PULL", block=0, sel=2),                # 16: OSR = CRC[7:0]
+        enc_alu("OSR", "INV", "OSR"),                    # 17: OSR = ~CRC[7:0]
+        enc_set("X", 7),                                 # 18: 8 bits
+        enc_out("PINS", 1, crc=0, cod=1, side_dly=0),    # 19: NRZI + bit-stuffing on CRC low byte
+        enc_jmp(19, cond="X--"),                         # 20: Loop 8 bits
+        # Transmit on-wire inverted CRC-16 high byte (~CRC[15:8]):
+        enc_fifo("PULL", block=0, sel=3),                # 21: OSR = CRC[15:8]
+        enc_alu("OSR", "INV", "OSR"),                    # 22: OSR = ~CRC[15:8]
+        enc_set("X", 7),                                 # 23: 8 bits
+        enc_out("PINS", 1, crc=0, cod=1, side_dly=0),    # 24: NRZI + bit-stuffing on CRC high byte
+        enc_jmp(24, cond="X--"),                         # 25: Loop 8 bits
+        # EOP: 2 bit-times SE0 (D+=0, D-=0) followed by LS J idle (D+=0, D-=1):
+        enc_set("PINS", 0, side_dly=5),                  # 26: EOP SE0 (D+=0, D-=0, 6 ticks = 2 bit-times)
+        enc_set("PINS", 2, side_dly=2),                  # 27: Return to LS J idle (D+=0, D-=1)
+        enc_set("IRQ", 1),                               # 28: Signal full USB LS packet + EOP complete
+        enc_jmp(29, cond="ALWAYS"),                      # 29: Halt/idle loop
+    ]
+
+
+def build_usb_crc16_fw(num_bytes: int = 8) -> list[int]:
+    """Hardware USB 2.0 CRC-16 computation firmware (poly=0xA001, seed=0xFFFF, crc_width=01)."""
+    return [
+        enc_cfg("CRC_INIT"),
+        enc_set("Y", max(0, num_bytes - 1)),
+        enc_fifo("PULL", block=1),
+        enc_set("X", 7),
+        enc_out("PINS", 1, crc=1, cod=0, side_dly=0),
+        enc_jmp(4, cond="X--"),
+        enc_jmp(2, cond="Y--"),
+        enc_fifo("PULL", block=0, sel=2),
+        enc_alu("ISR", "INV", "OSR"),
+        enc_fifo("PUSH", block=0),
+        enc_fifo("PULL", block=0, sel=3),
+        enc_alu("ISR", "INV", "OSR"),
+        enc_fifo("PUSH", block=0),
+        enc_set("IRQ", 1),
+        enc_jmp(14, cond="ALWAYS"),
+    ]
+
+
+def build_usb_crc5_fw() -> list[int]:
+    """Hardware USB 2.0 Token CRC-5 computation firmware (11 bits, poly=0x14, seed=0x1F, crc_width=10)."""
+    return [
+        enc_cfg("CRC_INIT"),
+        enc_fifo("PULL", block=1),
+        enc_set("X", 7),
+        enc_out("PINS", 1, crc=1, cod=0, side_dly=0),
+        enc_jmp(3, cond="X--"),
+        enc_fifo("PULL", block=1),
+        enc_set("X", 2),
+        enc_out("PINS", 1, crc=1, cod=0, side_dly=0),
+        enc_jmp(7, cond="X--"),
+        enc_fifo("PULL", block=0, sel=2),
+        enc_alu("ISR", "INV", "OSR"),
+        enc_fifo("PUSH", block=0),
+        enc_set("IRQ", 1),
+        enc_jmp(13, cond="ALWAYS"),
+    ]
+
+
+def build_10baset_eth_frame_fw(num_bytes: int = 4) -> list[int]:
+    """
+    10BASE-T Ethernet Full-Frame true 2-phase IEEE 802.3 Manchester TX + On-Wire CRC-32 FCS (closes F7).
+    Transmits payload bytes AND the 4 inverted CRC-32 FCS bytes on-wire in IEEE 802.3 Manchester,
+    while also pushing the 4 FCS bytes to RX FIFO for host verification.
+    """
+    return [
+        enc_cfg("CRC_INIT"),                             # 0: Seed = 0xFFFFFFFF
+        enc_cfg("MANCH_SET", 0),                         # 1: Manchester phase 0
+        enc_set("PINS", 1, side_dly=5),                  # 2: NLP HIGH (100 ns)
+        enc_set("PINS", 0, side_dly=3),                  # 3: Idle LOW before frame
+        enc_set("Y", max(0, num_bytes - 1)),             # 4: Payload byte count - 1
+        enc_fifo("PULL", block=1),                       # 5: Pull payload byte into OSR
+        enc_set("X", 15),                                # 6: 16 half-bits = 8 full Manchester bits
+        enc_out("PINS", 1, crc=1, cod=1, side_dly=0),    # 7: Phase 0 then Phase 1 (+CRC/shift on Phase 1)
+        enc_jmp(7, cond="X--"),                          # 8: Loop 16 half-bits
+        enc_jmp(5, cond="Y--"),                          # 9: Loop payload bytes
+        # FCS byte 0: transmit on-wire AND push to RX FIFO
+        enc_fifo("PULL", block=0, sel=2),                # 10: CRC[7:0]
+        enc_alu("OSR", "INV", "OSR"),                    # 11: OSR = ~CRC[7:0]
+        enc_alu("ISR", "MOV", "OSR"),                    # 12: Copy to ISR
+        enc_fifo("PUSH", block=0),                       # 13: Push FCS[0]
+        enc_set("X", 15),                                # 14: 16 half-bits
+        enc_out("PINS", 1, crc=0, cod=1, side_dly=0),    # 15: Manchester TX FCS[0]
+        enc_jmp(15, cond="X--"),                         # 16: Loop
+        # FCS byte 1:
+        enc_fifo("PULL", block=0, sel=3),                # 17: CRC[15:8]
+        enc_alu("OSR", "INV", "OSR"),                    # 18: OSR = ~CRC[15:8]
+        enc_alu("ISR", "MOV", "OSR"),                    # 19: Copy to ISR
+        enc_fifo("PUSH", block=0),                       # 20: Push FCS[1]
+        enc_set("X", 15),                                # 21: 16 half-bits
+        enc_out("PINS", 1, crc=0, cod=1, side_dly=0),    # 22: Manchester TX FCS[1]
+        enc_jmp(22, cond="X--"),                         # 23: Loop
+        # FCS byte 2:
+        enc_fifo("PULL", block=0, sel=4),                # 24: CRC[23:16]
+        enc_alu("OSR", "INV", "OSR"),                    # 25: OSR = ~CRC[23:16]
+        enc_alu("ISR", "MOV", "OSR"),                    # 26: Copy to ISR
+        enc_fifo("PUSH", block=0),                       # 27: Push FCS[2]
+        enc_set("X", 15),                                # 28: 16 half-bits
+        enc_out("PINS", 1, crc=0, cod=1, side_dly=0),    # 29: Manchester TX FCS[2]
+        enc_jmp(29, cond="X--"),                         # 30: Loop
+        # FCS byte 3:
+        enc_fifo("PULL", block=0, sel=5),                # 31: CRC[31:24]
+        enc_alu("OSR", "INV", "OSR"),                    # 32: OSR = ~CRC[31:24]
+        enc_alu("ISR", "MOV", "OSR"),                    # 33: Copy to ISR
+        enc_fifo("PUSH", block=0),                       # 34: Push FCS[3]
+        enc_set("X", 15),                                # 35: 16 half-bits
+        enc_out("PINS", 1, crc=0, cod=1, side_dly=0),    # 36: Manchester TX FCS[3]
+        enc_jmp(36, cond="X--"),                         # 37: Loop
+        enc_set("PINS", 0, side_dly=2),                  # 38: Return to idle LOW
+        enc_set("IRQ", 1),                               # 39: Signal frame + on-wire FCS complete
+        enc_jmp(40, cond="ALWAYS"),                      # 40: Halt/idle loop
+    ]
+
+
+PROGRAMS = {
+    "uart_tx": lambda: build_uart_tx_fw(bit_dly=5),
+    "nco_edge_wait": build_nco_edge_wait_fw,
+    "spi_mode0": build_spi_mode0_fw,
+    "spi_mode3": build_spi_mode3_fw,
+    "i2c_master_tx": build_i2c_master_tx_clean_fw,
+    "fifo_b2b_pull": build_fifo_b2b_pull_fw,
+    "call_stack": lambda: build_call_stack_fw(trigger_overflow=False),
+    "usb_ls_tx": lambda: build_usb_ls_tx_fw(num_payload_bytes=2),
+    "usb_crc16": lambda: build_usb_crc16_fw(num_bytes=8),
+    "usb_crc5": build_usb_crc5_fw,
+    "eth_10baset": lambda: build_10baset_eth_frame_fw(num_bytes=4),
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="jpe_asm.py",
+        description="JPE-2.3 16-bit Protocol Processor Assembler & Firmware CLI",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list", help="List built-in protocol firmware programs and word counts")
+    p_dump = sub.add_parser("dump", help="Assemble and emit a built-in program as 16-bit hex words")
+    p_dump.add_argument("program", choices=sorted(PROGRAMS.keys()))
+    p_dump.add_argument("--format", choices=["hex", "c", "verilog"], default="hex")
+    sub.add_parser("verify-crc", help="Print golden USB CRC-5, USB CRC-16, and IEEE 802.3 CRC-32 vectors")
+    args = parser.parse_args(argv)
+
+    if args.cmd == "list":
+        for name in sorted(PROGRAMS.keys()):
+            words = PROGRAMS[name]()
+            print(f"{name:16s}  {len(words):3d} instructions ({len(words) * 2:3d} bytes)")
+        return 0
+    if args.cmd == "dump":
+        words = PROGRAMS[args.program]()
+        if args.format == "hex":
+            for i, w in enumerate(words):
+                print(f"{i:03d}: 0x{w:04X}")
+        elif args.format == "c":
+            vals = ", ".join(f"0x{w:04X}" for w in words)
+            print(f"const uint16_t fw_{args.program}[{len(words)}] = {{ {vals} }};")
+        else:
+            for i, w in enumerate(words):
+                print(f"mem[{i}] = 16'h{w:04X};")
+        return 0
+    if args.cmd == "verify-crc":
+        crc32 = zlib.crc32(bytes([0xDE, 0xAD, 0xBE, 0xEF])) & 0xFFFFFFFF
+        print(f"USB CRC-5 (0x000)       = 0x02")
+        print(f"USB CRC-16 (GET_DESC)   = 0x94EB")
+        print(f"IEEE 802.3 CRC-32 (DEADBEEF) = 0x{crc32:08X}")
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
