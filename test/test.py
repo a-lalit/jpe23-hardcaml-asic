@@ -591,3 +591,251 @@ async def test_08_dual_engine_independent_rx_se0_and_stack(dut):
     assert ((await drv.read_reg(0x04)) & 0x20) == 0x20, "F8 FAIL: 3rd nested CALL did not set stack_ovf (SYS_STATUS[5])!"
     assert await drv.read_reg(0x24) == 3, "F8 FAIL: 3rd nested CALL corrupted return stack instead of unwinding cleanly to X=3!"
     dut._log.info("PASS T8: F2 independent PEE0/PEE1 SE0 + F8 2-level CALL/RET & safe post-overflow stack unwind verified.")
+
+
+@cocotb.test()
+async def test_09_jtag_tap_shift_dr(dut):
+    """T9 (Unanticipated Protocol): IEEE 1149.1 JTAG TAP Controller full-duplex Shift-DR (zero JTAG HW)."""
+    drv = await reset_dut(dut)
+    await drv.load_sram(0, jpe_asm.build_jtag_tap_shift_fw())
+    await drv.write_reg(0x10, 0x06)  # shift_r=1 (LSB-first), ss_bits=2 (uo[2]=TCK, uo[3]=TMS)
+    tdi_byte = 0xA5
+    tdo_byte = 0x5C
+    await drv.write_reg(0x20, tdi_byte)
+
+    # Full IEEE 1149.1 TAP state machine responder
+    tap_transitions = {
+        "TLR":        ("IDLE",       "TLR"),
+        "IDLE":       ("IDLE",       "SELECT_DR"),
+        "SELECT_DR":  ("CAPTURE_DR", "SELECT_IR"),
+        "CAPTURE_DR": ("SHIFT_DR",   "EXIT1_DR"),
+        "SHIFT_DR":   ("SHIFT_DR",   "EXIT1_DR"),
+        "EXIT1_DR":   ("PAUSE_DR",   "UPDATE_DR"),
+        "UPDATE_DR":  ("IDLE",       "SELECT_DR"),
+    }
+    state = "TLR"
+    visited = []
+    shift_reg = 0
+    captured_tdi = 0
+    bit_idx = 0
+    prev_tck = 0
+    stop_tap = False
+
+    async def jtag_slave():
+        nonlocal state, shift_reg, captured_tdi, bit_idx, prev_tck
+        while not stop_tap:
+            await RisingEdge(dut.clk)
+            uo = int(dut.uo_out.value)
+            tdi = (uo >> 1) & 1
+            tck = (uo >> 2) & 1
+            tms = (uo >> 3) & 1
+            if tck == 1 and prev_tck == 0:
+                if state == "CAPTURE_DR":
+                    shift_reg = tdo_byte
+                    bit_idx = 0
+                elif state == "SHIFT_DR":
+                    captured_tdi |= (tdi << bit_idx)
+                    bit_idx += 1
+                    shift_reg >>= 1
+                state = tap_transitions[state][tms]
+                visited.append(state)
+            elif tck == 0 and prev_tck == 1:
+                # JTAG updates TDO on falling edge of TCK
+                tdo_bit = (shift_reg & 1) if state == "SHIFT_DR" else 0
+                drv.proto_ui = tdo_bit
+                cur_ui = int(dut.ui_in.value)
+                dut.ui_in.value = ((drv.proto_ui & 0x3F) << 2) | (cur_ui & 0x03)
+            prev_tck = tck
+
+    task = cocotb.start_soon(jtag_slave())
+    await drv.write_reg(0x00, 0x01)
+    await ClockCycles(dut.clk, 260)
+    stop_tap = True
+    await task
+
+    rx_tdo = await drv.read_reg(0x24)
+    assert visited[:4] == ["IDLE", "SELECT_DR", "CAPTURE_DR", "SHIFT_DR"], f"JTAG TAP entry path mismatch: {visited}"
+    assert visited[-3:] == ["EXIT1_DR", "UPDATE_DR", "IDLE"], f"JTAG TAP exit path mismatch: {visited}"
+    assert bit_idx == 8, f"Expected 8 Shift-DR bits, got {bit_idx}"
+    assert captured_tdi == tdi_byte, f"JTAG TDI mismatch: 0x{captured_tdi:02X} != 0x{tdi_byte:02X}"
+    assert rx_tdo == tdo_byte, f"JTAG TDO mismatch: 0x{rx_tdo:02X} != 0x{tdo_byte:02X}"
+    dut._log.info(
+        f"PASS T9 (JTAG TAP): Full IEEE 1149.1 TAP path verified, TDI=0x{captured_tdi:02X}, TDO=0x{rx_tdo:02X}."
+    )
+
+
+@cocotb.test()
+async def test_10_onewire_reset_presence_tx_rx(dut):
+    """T10 (Unanticipated Protocol): Dallas/Maxim 1-Wire Reset/Presence + Byte TX + Byte RX (zero 1-Wire HW)."""
+    drv = await reset_dut(dut)
+    await drv.load_sram(0, jpe_asm.build_onewire_reset_tx_rx_fw())
+    await drv.write_reg(0x10, 0x04)  # shift_r=1 (LSB-first), ss_bits=0
+    cmd_byte = 0xCC   # 1-Wire SKIP ROM
+    slave_resp = 0x42
+    await drv.write_reg(0x20, cmd_byte)
+
+    phase = "WAIT_RESET"
+    low_cnt = 0
+    presence_cnt = 0
+    presence_sent = False
+    wr_bits = []
+    rd_idx = 0
+    rd_drive_low_cnt = 0
+    prev_m_oe = 0
+    stop_ow = False
+
+    async def onewire_slave():
+        nonlocal phase, low_cnt, presence_cnt, presence_sent, rd_idx, rd_drive_low_cnt, prev_m_oe
+        while not stop_ow:
+            await RisingEdge(dut.clk)
+            m_oe = (int(dut.uio_oe.value) >> 4) & 1  # 1 = master pulls bus LOW
+            slave_pull = 0
+
+            if phase == "WAIT_RESET":
+                if m_oe == 1:
+                    low_cnt += 1
+                else:
+                    if low_cnt >= 20:
+                        phase = "PRESENCE_WAIT"
+                        presence_cnt = 4
+                    low_cnt = 0
+            elif phase == "PRESENCE_WAIT":
+                presence_cnt -= 1
+                if presence_cnt <= 0:
+                    phase = "PRESENCE_PULSE"
+                    presence_cnt = 12
+            elif phase == "PRESENCE_PULSE":
+                slave_pull = 1
+                presence_cnt -= 1
+                if presence_cnt <= 0:
+                    presence_sent = True
+                    phase = "WRITE_BYTE"
+                    low_cnt = 0
+            elif phase == "WRITE_BYTE":
+                if m_oe == 1:
+                    low_cnt += 1
+                elif prev_m_oe == 1 and low_cnt >= 2:
+                    # Short LOW (4 cyc) = 1, Long LOW (12 cyc) = 0
+                    wr_bits.append(0 if low_cnt >= 8 else 1)
+                    low_cnt = 0
+                    if len(wr_bits) == 8:
+                        phase = "READ_BYTE"
+            elif phase == "READ_BYTE":
+                if prev_m_oe == 0 and m_oe == 1 and rd_idx < 8:
+                    # Master initiated read slot: hold bus LOW for 12 cycles if bit==0, else release
+                    bit_val = (slave_resp >> rd_idx) & 1
+                    rd_drive_low_cnt = 12 if bit_val == 0 else 0
+                    rd_idx += 1
+                if rd_drive_low_cnt > 0:
+                    slave_pull = 1
+                    rd_drive_low_cnt -= 1
+
+            prev_m_oe = m_oe
+            bus_val = 0 if (m_oe or slave_pull) else 1
+            drv.proto_uio = 0xE | bus_val
+            if (int(dut.ui_in.value) & 1) == 1:
+                dut.uio_in.value = (drv.proto_uio & 0x0F) << 4
+
+    task = cocotb.start_soon(onewire_slave())
+    await drv.write_reg(0x00, 0x01)
+    await ClockCycles(dut.clk, 650)
+    stop_ow = True
+    await task
+
+    rx_byte = await drv.read_reg(0x24)
+    decoded_cmd = sum((b << i) for i, b in enumerate(wr_bits))
+    assert presence_sent, "1-Wire Reset/Presence handshake did not occur!"
+    assert len(wr_bits) == 8, f"Expected 8 written 1-Wire bits, got {len(wr_bits)}"
+    assert decoded_cmd == cmd_byte, f"1-Wire TX byte mismatch: 0x{decoded_cmd:02X} != 0x{cmd_byte:02X}"
+    assert rx_byte == slave_resp, f"1-Wire RX byte mismatch: 0x{rx_byte:02X} != 0x{slave_resp:02X}"
+    dut._log.info(
+        f"PASS T10 (1-Wire): Reset/Presence handshake, Write SKIP_ROM=0x{decoded_cmd:02X}, Read=0x{rx_byte:02X} verified."
+    )
+
+
+@cocotb.test()
+async def test_11_can_wired_and_arbitration(dut):
+    """T11 (Unanticipated Protocol): CAN 2.0A Wired-AND TX + Hardware Arbitration-Loss Detection (JMP COLL)."""
+    # Part A: Uncontested CAN TX (wins arbitration, verifies SOF + 8-bit ID on wire)
+    drv = await reset_dut(dut)
+    await drv.load_sram(0, jpe_asm.build_can_arb_tx_fw())
+    await drv.write_reg(0x10, 0x00)  # MSB-first (shift_r=0), ss_bits=0
+    arb_id = 0x55  # 0b0101_0101 MSB-first
+    await drv.write_reg(0x20, arb_id)
+
+    wire_trace = []
+    stop_can = False
+
+    async def can_bus_uncontested():
+        while not stop_can:
+            await RisingEdge(dut.clk)
+            m_oe = (int(dut.uio_oe.value) >> 4) & 1
+            bus_val = 0 if m_oe else 1  # Wired-AND: 0=Dominant, 1=Recessive
+            drv.proto_uio = 0xE | bus_val
+            if (int(dut.ui_in.value) & 1) == 1:
+                dut.uio_in.value = (drv.proto_uio & 0x0F) << 4
+            wire_trace.append(bus_val)
+
+    task = cocotb.start_soon(can_bus_uncontested())
+    await drv.write_reg(0x00, 0x01)
+    await ClockCycles(dut.clk, 220)
+    stop_can = True
+    await task
+
+    status_a = await drv.read_reg(0x24)
+    assert status_a == 0x0A, f"CAN uncontested TX should win arbitration (0x0A), got 0x{status_a:02X}"
+    # Verify SOF (8 cyc dominant 0) followed by 8 arbitration bits (9 cyc/bit: 6 cyc OUT + 1 cyc COLL + 2 cyc JMP)
+    sof_idx = next(i for i in range(1, len(wire_trace)) if wire_trace[i - 1] == 1 and wire_trace[i] == 0)
+    assert all(wire_trace[sof_idx + k] == 0 for k in range(8)), "CAN SOF dominant width mismatch!"
+    decoded_id = 0
+    for b in range(8):
+        # First bit starts after SOF (8 cyc) + SET X (1 cyc) = sof_idx + 9; each bit loop = 9 cycles
+        sample_idx = sof_idx + 9 + b * 9 + 3
+        decoded_id = (decoded_id << 1) | wire_trace[sample_idx]
+    assert decoded_id == arb_id, f"CAN wire ID decode mismatch: 0x{decoded_id:02X} != 0x{arb_id:02X}"
+
+    # Part B: Competing higher-priority CAN node drives Dominant 0 during bit 1 (when our node sends Recessive 1)!
+    await drv.write_reg(0x00, 0x04)  # Soft reset PEE0
+    await drv.write_reg(0x00, 0x00)
+    await drv.write_reg(0x20, arb_id)  # bit 0 = 0 (Dom), bit 1 = 1 (Rec -> COLLISION!)
+
+    stop_b = False
+    coll_injected = False
+    oe_after_coll = []
+
+    async def can_bus_competing():
+        nonlocal coll_injected
+        sof_seen = False
+        cyc_since_sof = 0
+        while not stop_b:
+            await RisingEdge(dut.clk)
+            m_oe = (int(dut.uio_oe.value) >> 4) & 1
+            if not sof_seen and m_oe == 1:
+                sof_seen = True
+                cyc_since_sof = 0
+            elif sof_seen:
+                cyc_since_sof += 1
+            # Bit 1 is at cyc_since_sof in [18..26]; competing node drives Dominant 0!
+            competitor_dom = 1 if (sof_seen and 18 <= cyc_since_sof <= 26) else 0
+            if competitor_dom:
+                coll_injected = True
+            if sof_seen and cyc_since_sof >= 32:
+                oe_after_coll.append(m_oe)
+            bus_val = 0 if (m_oe or competitor_dom) else 1
+            drv.proto_uio = 0xE | bus_val
+            if (int(dut.ui_in.value) & 1) == 1:
+                dut.uio_in.value = (drv.proto_uio & 0x0F) << 4
+
+    task_b = cocotb.start_soon(can_bus_competing())
+    await drv.write_reg(0x00, 0x01)
+    await ClockCycles(dut.clk, 160)
+    stop_b = True
+    await task_b
+
+    status_b = await drv.read_reg(0x24)
+    assert coll_injected, "CAN competing dominant pulse was not injected!"
+    assert status_b == 6, f"CAN arbitration should be lost at bit 1 (remaining X=6), got X={status_b}"
+    assert all(x == 0 for x in oe_after_coll), "CAN node failed to release bus immediately after arbitration loss!"
+    dut._log.info(
+        f"PASS T11 (CAN 2.0A): Uncontested ID=0x{decoded_id:02X} won (0x0A); live collision lost cleanly at bit 1 (X={status_b}) with immediate bus release."
+    )

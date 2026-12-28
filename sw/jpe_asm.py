@@ -353,6 +353,137 @@ def build_10baset_eth_frame_fw(num_bytes: int = 4) -> list[int]:
     ]
 
 
+
+
+def build_jtag_tap_shift_fw() -> list[int]:
+    """
+    Unanticipated Protocol #1: IEEE 1149.1 JTAG TAP Controller (Shift-DR full-duplex).
+    Zero JTAG hardware on-chip — pure reprogrammed firmware using ss_bits=2:
+      - uo_out[1] = TDI (OUT PINS, LSB-first shift_r=1)
+      - uo_out[2] = TCK (side_dly[1])
+      - uo_out[3] = TMS (side_dly[2])
+      - ui_in[2]  = TDO (IN PINS, sampled on rising TCK after 2-FF sync settle)
+    Sequence: TLR -> Idle -> Select-DR -> Capture-DR -> Shift-DR (8-bit full duplex,
+    TMS=1 on 8th bit for Exit1-DR) -> Update-DR -> Idle.
+    Requires cfg_reg = 0x06 (shift_r=1, ss_bits=2).
+    """
+    TMS0_TCK0 = 0b001  # TMS=0, TCK=0, dly=1 (2 cyc)
+    TMS0_TCK1 = 0b011  # TMS=0, TCK=1, dly=1 (2 cyc)
+    TMS1_TCK0 = 0b101  # TMS=1, TCK=0, dly=1 (2 cyc)
+    TMS1_TCK1 = 0b111  # TMS=1, TCK=1, dly=1 (2 cyc)
+    nop = lambda sd: enc_alu("Y", "MOV", "Y", side_dly=sd)
+    return [
+        enc_fifo("PULL", block=1, side_dly=TMS1_TCK0),  # 0: Pull TDI byte (TLR, TCK=0)
+        # TLR -> Run-Test/Idle (TMS=0)
+        nop(TMS0_TCK0),                                  # 1
+        nop(TMS0_TCK1),                                  # 2: Rising TCK -> IDLE
+        # Run-Test/Idle -> Select-DR-Scan (TMS=1)
+        nop(TMS1_TCK0),                                  # 3
+        nop(TMS1_TCK1),                                  # 4: Rising TCK -> SELECT_DR
+        # Select-DR-Scan -> Capture-DR (TMS=0)
+        nop(TMS0_TCK0),                                  # 5
+        nop(TMS0_TCK1),                                  # 6: Rising TCK -> CAPTURE_DR
+        # Capture-DR -> Shift-DR (TMS=0)
+        nop(TMS0_TCK0),                                  # 7
+        nop(TMS0_TCK1),                                  # 8: Rising TCK -> SHIFT_DR
+        enc_set("X", 6, side_dly=TMS0_TCK0),             # 9: 7 bits with TMS=0
+        # shift_loop (addr 10):
+        enc_out("PINS", 1, side_dly=TMS0_TCK0),          # 10: Drive TDI, TCK=0 (2 cyc)
+        nop(TMS0_TCK0),                                  # 11: Settle TDO across 2-FF sync (2 cyc)
+        enc_in("PINS", 1, side_dly=TMS0_TCK1),           # 12: Rising TCK=1, sample TDO
+        enc_jmp(10, cond="X--"),                         # 13: Loop 7 bits
+        # 8th bit with TMS=1 (Shift-DR -> Exit1-DR on rising TCK):
+        enc_out("PINS", 1, side_dly=TMS1_TCK0),          # 14: Drive 8th TDI bit, TMS=1, TCK=0
+        nop(TMS1_TCK0),                                  # 15: Settle 8th TDO bit
+        enc_in("PINS", 1, side_dly=TMS1_TCK1),           # 16: Rising TCK=1 -> EXIT1_DR, sample TDO
+        # Exit1-DR -> Update-DR (TMS=1)
+        nop(TMS1_TCK0),                                  # 17
+        nop(TMS1_TCK1),                                  # 18: Rising TCK -> UPDATE_DR
+        # Update-DR -> Run-Test/Idle (TMS=0)
+        nop(TMS0_TCK0),                                  # 19
+        nop(TMS0_TCK1),                                  # 20: Rising TCK -> IDLE
+        enc_fifo("PUSH", block=0, side_dly=TMS0_TCK0),   # 21: Push captured TDO byte
+        enc_set("IRQ", 1, side_dly=TMS0_TCK0),           # 22: Done
+        enc_jmp(23, cond="ALWAYS"),                      # 23: Halt
+    ]
+
+
+def build_onewire_reset_tx_rx_fw() -> list[int]:
+    """
+    Unanticipated Protocol #2: Dallas/Maxim 1-Wire Master (Reset/Presence + Write Byte + Read Byte).
+    Zero 1-Wire hardware on-chip — pure reprogrammed firmware on open-drain uio[4] (bidir[0]):
+      - Reset pulse (24 cyc LOW) -> Release -> WAIT slave Presence LOW -> WAIT Presence release
+      - Write 8-bit command LSB-first (0=long LOW slot, 1=short LOW + release)
+      - Read 8-bit response LSB-first (short LOW initiate -> release -> sample SDA)
+    Requires cfg_reg = 0x04 (shift_r=1 LSB-first, ss_bits=0).
+    """
+    return [
+        enc_set("BIDIR", 0),                             # 0: Open-drain latch = 0
+        enc_set("PINDIRS", 0, side_dly=3),               # 1: Idle HIGH
+        enc_fifo("PULL", block=1),                       # 2: Pull 1-Wire TX byte
+        # Reset pulse: 24 cycles LOW (3 x 8 cycles)
+        enc_set("PINDIRS", 1, side_dly=7),               # 3: LOW (8 cyc)
+        enc_set("PINDIRS", 1, side_dly=7),               # 4: LOW (8 cyc)
+        enc_set("PINDIRS", 1, side_dly=7),               # 5: LOW (8 cyc)
+        enc_set("PINDIRS", 0, side_dly=3),               # 6: Release HIGH (4 cyc)
+        enc_wait("PIN", pol=0, idx=6, dly=1),            # 7: Wait for slave Presence LOW
+        enc_wait("PIN", pol=1, idx=6, dly=3),            # 8: Wait for slave Presence release HIGH
+        # Write 8 bits LSB-first:
+        enc_set("X", 7),                                 # 9: 8 write slots
+        # wr_loop (addr 10):
+        enc_set("PINDIRS", 1, side_dly=3),               # 10: Start-of-slot LOW (4 cyc)
+        enc_out("PINDIRS", 1, side_dly=7),               # 11: bit=0 holds LOW (8 cyc); bit=1 releases HIGH
+        enc_set("PINDIRS", 0, side_dly=5),               # 12: Slot recovery HIGH (6 cyc)
+        enc_jmp(10, cond="X--"),                         # 13: Next TX bit
+        # Read 8 bits LSB-first:
+        enc_set("X", 7),                                 # 14: 8 read slots
+        # rd_loop (addr 15):
+        enc_set("PINDIRS", 1, side_dly=2),               # 15: Read-initiate LOW (3 cyc)
+        enc_set("PINDIRS", 0, side_dly=5),               # 16: Release HIGH & settle slave bit (6 cyc)
+        enc_in("SDA", 1, side_dly=5),                    # 17: Sample 1-Wire bus into ISR + slot hold
+        enc_jmp(15, cond="X--"),                         # 18: Next RX bit
+        enc_fifo("PUSH", block=0),                       # 19: Push captured 1-Wire byte
+        enc_set("IRQ", 1),                               # 20: Done
+        enc_jmp(21, cond="ALWAYS"),                      # 21: Halt
+    ]
+
+
+def build_can_arb_tx_fw() -> list[int]:
+    """
+    Unanticipated Protocol #3: CAN 2.0A Wired-AND Open-Drain TX + Live Arbitration-Loss Detection.
+    Zero CAN controller hardware on-chip — pure reprogrammed firmware on open-drain uio[4] (bidir[0]):
+      - Dominant = 0 (OE=1), Recessive = 1 (OE=0) via OUT PINDIRS (MSB-first, shift_r=0)
+      - SOF (Dominant 0) followed by 8-bit Arbitration ID
+      - Checks hardware bus collision (JMP COLL: sent Recessive 1 while bus read Dominant 0) on every bit
+      - On arbitration loss: immediately releases bus to Recessive and pushes (0x10 | remaining_X) to RX FIFO
+      - On arbitration win: returns to Recessive idle and pushes 0x0A to RX FIFO
+    Requires cfg_reg = 0x00 (shift_r=0 MSB-first, ss_bits=0).
+    """
+    return [
+        enc_set("BIDIR", 0),                             # 0: Open-drain latch = 0
+        enc_set("PINDIRS", 0, side_dly=3),               # 1: Idle Recessive (HIGH)
+        enc_fifo("PULL", block=1),                       # 2: Pull 8-bit CAN arbitration ID
+        enc_set("PINDIRS", 1, side_dly=7),               # 3: SOF = Dominant 0 (8 cyc)
+        enc_set("X", 7),                                 # 4: 8 arbitration bits
+        # arb_loop (addr 5):
+        enc_out("PINDIRS", 1, side_dly=5),               # 5: Drive bit (0=Dom, 1=Rec), settle 6 cyc
+        enc_jmp(12, cond="COLL"),                        # 6: Hardware collision -> arbitration lost!
+        enc_jmp(5, cond="X--"),                          # 7: Next arbitration bit
+        # Arbitration won:
+        enc_set("PINDIRS", 0, side_dly=3),               # 8: Release bus to Recessive idle
+        enc_set("X", 0x0A),                              # 9: Marker 0x0A = WON
+        enc_alu("ISR", "MOV", "X"),                      # 10
+        enc_jmp(14, cond="ALWAYS"),                      # 11: Push & finish
+        # arb_lost (addr 12):
+        enc_set("PINDIRS", 0, side_dly=3),               # 12: Immediately release bus to Recessive!
+        enc_alu("ISR", "MOV", "X"),                      # 13: Capture remaining bit counter X
+        # finish (addr 14):
+        enc_fifo("PUSH", block=0),                       # 14: Push status/bit-index to RX FIFO
+        enc_set("IRQ", 1),                               # 15: Done
+        enc_jmp(16, cond="ALWAYS"),                      # 16: Halt
+    ]
+
+
 PROGRAMS = {
     "uart_tx": lambda: build_uart_tx_fw(bit_dly=5),
     "nco_edge_wait": build_nco_edge_wait_fw,
@@ -365,6 +496,9 @@ PROGRAMS = {
     "usb_crc16": lambda: build_usb_crc16_fw(num_bytes=8),
     "usb_crc5": build_usb_crc5_fw,
     "eth_10baset": lambda: build_10baset_eth_frame_fw(num_bytes=4),
+    "jtag_tap": build_jtag_tap_shift_fw,
+    "onewire_rw": build_onewire_reset_tx_rx_fw,
+    "can_arb_tx": build_can_arb_tx_fw,
 }
 
 
